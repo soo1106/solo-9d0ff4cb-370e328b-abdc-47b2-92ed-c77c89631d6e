@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
+import os
 import uuid
 from pathlib import Path
 
@@ -31,8 +33,9 @@ from .config import Settings
 from .engine import (
     RestoreError,
     RestoreReport,
+    commit_restore,
     failure_report,
-    restore_tar,
+    restore_lock,
 )
 from .seed import list_tree, reset_demo, seed_demo
 
@@ -48,12 +51,58 @@ def _safe_upload_name(original: str) -> str:
     return f"{uuid.uuid4().hex}{suffix}"
 
 
-def _save_report(settings: Settings, report: RestoreReport) -> Path:
-    path = settings.report_dir / f"{report.id}.json"
-    path.write_text(
-        json.dumps(report.to_json(), ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return path
+def write_report(settings: Settings, report: RestoreReport) -> Path:
+    """原子写入 JSON 报告并回读校验，返回最终路径。
+
+    流程：同目录临时文件（O_EXCL 随机名）→ 写满 + flush + fsync →
+    ``os.replace`` 原子改名 → 重新读取并按 :class:`RestoreReport` 重建
+    （与 ``GET /reports/<id>`` 同一加载口径）。
+
+    任何一步失败都清理临时文件；若改名后回读失败则删除最终文件，
+    因此报告目录里绝不会留下半份 / 不可回看的报告。
+    """
+    report_dir = settings.report_dir
+    report_dir.mkdir(parents=True, exist_ok=True)
+    final = report_dir / f"{report.id}.json"
+    payload = json.dumps(report.to_json(), ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = report_dir / f".{report.id}.json.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    replaced = False
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+
+        os.replace(tmp, final)
+        replaced = True
+
+        # 尽力 fsync 目录，保证改名持久化（失败不影响内容正确性）
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(report_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+        # 整份报告必须能被重新解析为报告对象，才算“可以回看”
+        data = json.loads(final.read_text(encoding="utf-8"))
+        known = {f.name for f in dataclasses.fields(RestoreReport)}
+        RestoreReport(**{k: v for k, v in data.items() if k in known})
+    except BaseException:
+        if replaced:
+            with contextlib.suppress(OSError):
+                final.unlink()
+        else:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
+    return final
 
 
 def _load_report(settings: Settings, rid: str) -> RestoreReport:
@@ -63,7 +112,8 @@ def _load_report(settings: Settings, rid: str) -> RestoreReport:
     if not path.is_file():
         abort(404)
     data = json.loads(path.read_text(encoding="utf-8"))
-    return RestoreReport(**data)
+    known = {f.name for f in dataclasses.fields(RestoreReport)}
+    return RestoreReport(**{k: v for k, v in data.items() if k in known})
 
 
 def _recent_reports(settings: Settings, limit: int = 6) -> list[dict]:
@@ -123,7 +173,9 @@ def create_app(config_overrides: dict | None = None) -> Flask:
 
     @app.post("/demo/seed")
     def demo_seed():
-        created = seed_demo(settings.restore_root)
+        # 与还原共用同一把目标盘锁，避免种子写入与批处理交错
+        with restore_lock(settings.restore_root):
+            created = seed_demo(settings.restore_root)
         if created:
             flash(f"已写入 {len(created)} 个演示旧文件：{', '.join(created)}", "ok")
         else:
@@ -132,7 +184,8 @@ def create_app(config_overrides: dict | None = None) -> Flask:
 
     @app.post("/demo/reset")
     def demo_reset():
-        removed = reset_demo(settings.restore_root)
+        with restore_lock(settings.restore_root):
+            removed = reset_demo(settings.restore_root)
         flash(f"演示目录已清空，删除顶层条目 {len(removed)} 个。", "warn")
         return redirect(url_for("index"))
 
@@ -170,11 +223,24 @@ def create_app(config_overrides: dict | None = None) -> Flask:
         upload.save(spool_path)
 
         try:
-            report = restore_tar(spool_path, settings.restore_root, tar_name=original_name)
+            # 完整事务在引擎锁内完成：写入校验 → 报告原子落盘+回读 →
+            # 报告失败则补偿回滚本批。只有整份报告可回看才会返回 committed。
+            report = commit_restore(
+                spool_path,
+                settings.restore_root,
+                tar_name=original_name,
+                save_report=lambda r: write_report(settings, r),
+            )
         except RestoreError as exc:
             report = failure_report(original_name, settings.restore_root, exc)
-            with contextlib.suppress(OSError):
-                _save_report(settings, report)
+            # 失败报告也走原子写入；若报告目录本身不可写（stage=report 的典型
+            # 情形），best-effort 标记 persisted=False，页面不给出失效链接。
+            try:
+                write_report(settings, report)
+                report.persisted = True
+            except Exception as save_exc:  # noqa: BLE001 - 失败报告持久化不应掩盖主异常
+                report.persisted = False
+                app.logger.warning("failure report not persisted: %s", save_exc)
             app.logger.warning("restore failed: %s: %s", exc.stage, exc)
             return render_template("error.html", report=report, settings=settings), 422
         except Exception as exc:  # noqa: BLE001 - 页面需要展示失败而不是 500 白页
@@ -190,7 +256,7 @@ def create_app(config_overrides: dict | None = None) -> Flask:
             with contextlib.suppress(OSError):
                 spool_path.unlink()
 
-        _save_report(settings, report)
+        # 走到这里说明文件校验通过且报告已原子写入并回读成功
         return render_template("result.html", report=report, settings=settings,
                                 tree=list_tree(settings.restore_root))
 

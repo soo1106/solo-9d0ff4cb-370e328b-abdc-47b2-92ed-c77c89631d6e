@@ -25,7 +25,9 @@
 </section>
 
 <div class="notice notice-ok">
-  ✅ 规划校验通过、逐文件内容与链接校验通过；本批写入以日志方式提交，未覆盖目标盘任何已有路径。
+  ✅ 规划校验通过、逐文件内容与链接校验通过；整份报告已原子写入
+  <code>{{ settings.report_dir }}</code> 并回读重建成功（可经“报告固定链接”回看）。
+  网页仅在以上全部通过后才显示本成功页；本批写入以日志方式提交，未覆盖目标盘任何已有路径。
   报告 ID：<code>{{ report.id }}</code> · 时间：<code>{{ report.created_at }}</code>
 </div>
 

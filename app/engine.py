@@ -65,6 +65,16 @@ class RollbackError(ApplyError):
     stage = "rollback"
 
 
+class ReportCommitError(RestoreError):
+    """文件已写入并校验通过，但报告未能完整写入/回看。
+
+    此时网页事务会按本次操作日志补偿回滚目标盘，本批内容同样不生效；
+    报告目录中由原子写入保证不会留下半份 JSON。
+    """
+
+    stage = "report"
+
+
 def ci_key(rel_posix: str) -> str:
     """大小写不敏感判重键。路径分隔符 '/' 不受 casefold 影响。"""
     return rel_posix.casefold()
@@ -137,6 +147,9 @@ class RestoreReport:
     rows: list[dict]
     error: Optional[dict] = None
     rollback_detail: Optional[str] = None
+    # 报告 JSON 是否已经完整落盘并可经 /reports/<id> 回看；
+    # 报告目录本身不可写等情况下为 False，页面不给出失效的回看链接。
+    persisted: bool = True
 
     def to_json(self) -> dict:
         return dataclasses.asdict(self)
@@ -507,44 +520,122 @@ def _counts(planned: list[PlannedEntry]) -> dict[str, int]:
     return counts
 
 
-def restore_tar(
-    tar_path: str | os.PathLike[str],
-    target_root: str | os.PathLike[str],
-    tar_name: Optional[str] = None,
-    fault: Optional[FaultHook] = None,
-) -> RestoreReport:
-    """还原一个 TAR 到目标演示目录，返回可序列化报告。
+def _read_plan_apply(
+    tar_path: Path, root: Path, fault: Optional[FaultHook]
+) -> tuple[list[PlannedEntry], list[JournalItem]]:
+    """锁内执行：读取归档 → 纯规划 → 写入并校验。
 
-    任何失败都抛出 RestoreError 子类，且目标目录中不会留下本批内容。
+    规划失败抛 PlanError（零写入）；应用/校验失败由 apply_plan 自行回滚后
+    抛 ApplyError。成功时返回规划列表与操作日志（供报告提交失败时补偿回滚）。
     """
-    tar_path = Path(tar_path)
-    root = Path(target_root)
-    started = time.time()
+    try:
+        entries = read_tar(tar_path)  # ArchiveError：尚未触碰目标目录
+    except ArchiveError as exc:
+        raise PlanError(f"归档读取/校验失败：{exc}") from exc
+    planned = build_plan(root, entries)  # PlanError：未写入
+    journal = apply_plan(root, planned, fault=fault)  # ApplyError：已回滚
+    return planned, journal
 
-    with restore_lock(root):
-        try:
-            entries = read_tar(tar_path)  # ArchiveError：尚未触碰目标目录
-        except ArchiveError as exc:
-            raise PlanError(f"归档读取/校验失败：{exc}") from exc
-        planned = build_plan(root, entries)  # PlanError：未写入
-        apply_plan(root, planned, fault=fault)  # ApplyError：已回滚
 
-    report = RestoreReport(
+def _build_report(
+    planned: list[PlannedEntry],
+    tar_name: str,
+    root: Path,
+    started: float,
+) -> RestoreReport:
+    return RestoreReport(
         id=uuid.uuid4().hex[:12],
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        tar_name=tar_name or tar_path.name,
+        tar_name=tar_name,
         target_root=str(root.resolve()),
         status="committed",
         total_entries=len([p for p in planned if p.in_archive]),
         counts=_counts(planned),
         rows=[p.to_row() for p in planned if p.in_archive],
     )
+
+
+# 报告持久化回调：成功返回 None；抛异常表示“整份报告未能提交/回看”。
+ReportSaver = Callable[[RestoreReport], None]
+
+
+def restore_tar(
+    tar_path: str | os.PathLike[str],
+    target_root: str | os.PathLike[str],
+    tar_name: Optional[str] = None,
+    fault: Optional[FaultHook] = None,
+) -> RestoreReport:
+    """还原一个 TAR 到目标演示目录，返回可序列化报告（不负责报告落盘）。
+
+    任何失败都抛出 RestoreError 子类，且目标目录中不会留下本批内容。
+    CLI / 自测引擎段使用；网页流程请用 :func:`commit_restore`，
+    它把报告持久化与可能的补偿回滚也纳入同一把目标盘锁。
+    """
+    tar_path = Path(tar_path)
+    root = Path(target_root)
+    started = time.time()
+
+    with restore_lock(root):
+        planned, _journal = _read_plan_apply(tar_path, root, fault)
+
+    report = _build_report(planned, tar_name or tar_path.name, root, started)
     report.counts["elapsed_ms"] = int((time.time() - started) * 1000)
     return report
 
 
+def commit_restore(
+    tar_path: str | os.PathLike[str],
+    target_root: str | os.PathLike[str],
+    tar_name: Optional[str] = None,
+    *,
+    save_report: Optional[ReportSaver] = None,
+    fault: Optional[FaultHook] = None,
+) -> RestoreReport:
+    """网页使用的完整提交事务。
+
+    同一把 ``restore_lock`` 覆盖三个阶段，期间其它批次只能等待：
+
+    1. 读取 / 规划 / 写入 / 逐文件与逐链接校验（失败即引擎内回滚）；
+    2. 构造报告并调用 ``save_report`` 原子持久化 + 回读校验
+       （“整份报告能回看”才算报告提交成功）；
+    3. 若报告提交失败，用第 1 步的操作日志逆序补偿撤销本批全部新建
+       文件、链接与目录，保留盘上原有内容，然后抛 :class:`ReportCommitError`。
+
+    因为锁一直持有到补偿回滚结束，后处理的并发批次在 ``scan_target``
+    时看到的一定是前一批“成功留下”或“撤销后”的最终路径，判重与链接
+    重写都基于真实去留。
+    """
+    tar_path = Path(tar_path)
+    root = Path(target_root)
+    started = time.time()
+
+    with restore_lock(root):
+        planned, journal = _read_plan_apply(tar_path, root, fault)
+        report = _build_report(planned, tar_name or tar_path.name, root, started)
+        report.counts["elapsed_ms"] = int((time.time() - started) * 1000)
+
+        if save_report is not None:
+            try:
+                save_report(report)
+            except Exception as report_exc:  # noqa: BLE001 - 任何报告提交失败都要补偿
+                rb_errors = rollback(root, journal)
+                if rb_errors:
+                    raise RollbackError(
+                        f"报告写入/回看失败：{report_exc}；补偿回滚亦有错误: "
+                        + " | ".join(rb_errors)
+                    ) from report_exc
+                raise ReportCommitError(
+                    "文件内容与链接已全部校验通过，但整份报告未能写入或回读成功；"
+                    "为保证目标盘与报告一致，已按操作日志撤销本批新建的文件、链接和目录，"
+                    f"盘上原有内容保持不变。报告阶段原因：{report_exc}"
+                ) from report_exc
+
+    return report
+
+
 def failure_report(
-    tar_name: str, target_root: str | os.PathLike[str], exc: RestoreError
+    tar_name: str, target_root: str | os.PathLike[str], exc: RestoreError,
+    *, persisted: bool = True,
 ) -> RestoreReport:
     """把失败异常整理成报告对象（供网页持久化/展示）。"""
     return RestoreReport(
@@ -558,6 +649,7 @@ def failure_report(
         rows=[],
         error={"stage": exc.stage, "type": type(exc).__name__, "message": str(exc)},
         rollback_detail=getattr(exc, "rollback_detail", None),
+        persisted=persisted,
     )
 
 

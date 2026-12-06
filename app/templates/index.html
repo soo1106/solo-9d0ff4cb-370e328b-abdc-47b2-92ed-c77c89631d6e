@@ -25,7 +25,7 @@
       </label>
       <div class="form-actions">
         <button type="submit" class="btn btn-primary" id="submit-btn">开始还原</button>
-        <span class="hint">上限 {{ settings.max_upload_bytes // 1024 // 1024 }} MB · 同目录还原串行加锁</span>
+        <span class="hint">上限 {{ settings.max_upload_bytes // 1024 // 1024 }} MB · 还原+报告提交全程同目录加锁串行</span>
       </div>
     </form>
 
@@ -121,7 +121,8 @@
     <li><strong>撞名让位：</strong>其余情况新条目改放到 <code>原名.restored-&lt;n&gt;扩展名</code>，编号在 CI 命名空间内递增，保证不与任何现有/本批路径冲突。</li>
     <li><strong>旧文件保留：</strong>应用从不打开覆盖目标已有路径；种子旧文件与历史还原结果始终原样保留。</li>
     <li><strong>链接重写：</strong>相对链接先按链接所在归档目录解析到归档内普通文件，再取该文件实际落盘路径，用 <code>os.path.relpath</code> 重算相对目标串。</li>
-    <li><strong>整批事务：</strong>先纯规划（零写入），再带日志写入并逐文件校验；任何错误逆序回滚本批新建内容。</li>
+    <li><strong>整批事务：</strong>先纯规划（零写入），再带日志写入并逐文件校验；报告原子落盘并回读成功后网页才显示成功。任何阶段出错都逆序回滚本批新建内容——<strong>报告写失败时同样撤销已恢复的文件 / 链接 / 目录</strong>，且不留半份报告。</li>
+    <li><strong>并发交错：</strong>同一目标盘的“还原 + 报告提交 + 补偿回滚”由同一把跨进程锁串行化；后一批判重只依据前一批成功留下或撤销后实际存在的路径，本批链接始终指向本批文件的实际新路径。</li>
   </ol>
 </section>
 

@@ -27,7 +27,7 @@ services:
       start_period: 10s
 
   # 可选：docker compose run --rm selftest
-  # 跑完全部 116 项引擎/HTTP/CLI 自测后退出；不随 `docker compose up` 启动。
+  # 跑完全部 170 项引擎/并发交错/HTTP/CLI 自测后退出；不随 `docker compose up` 启动。
   selftest:
     build: .
     image: ci-case-insensitive-restore:latest

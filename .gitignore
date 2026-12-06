@@ -10,6 +10,8 @@ venv/
 data/demo_target/*
 data/uploads/*
 data/reports/*
+# 目标盘跨进程锁（位于 data/ 下、演示盘之外）
+data/.*.restore.lock
 !data/**/.gitkeep
 
 # 编辑器 / 系统

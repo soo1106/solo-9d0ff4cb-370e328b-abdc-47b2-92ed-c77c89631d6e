@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import traceback
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -27,8 +28,10 @@ sys.path.insert(0, str(REPO))
 from app.engine import (  # noqa: E402
     ApplyError,
     PlanError,
+    ReportCommitError,
     RestoreError,
     ci_key,
+    commit_restore,
     restore_tar,
 )
 from app.seed import list_tree, seed_demo  # noqa: E402
@@ -317,7 +320,199 @@ def test_permission_failure() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 测试 6：路径安全单元检查
+# 测试 6：报告提交失败 → 补偿回滚；同名归档交错判重 + 链接指向本批
+# ---------------------------------------------------------------------------
+
+def build_same_name_tar(tar_path: Path, batch: str) -> tuple[Path, bytes]:
+    """构造两个测试批次共用的小包：顶层同名文件 Shared.txt + 指向它的相对链接。"""
+    content = (
+        f"ARCHIVE-CONTENT: Shared.txt from {batch}\n"
+        f"BATCH-MARKER: {batch}\n"
+    ).encode("utf-8")
+    b = TarBuilder()
+    b.file("Shared.txt", content)
+    b.dir("links")
+    b.symlink("links/to_shared", "../Shared.txt")
+    b.write(tar_path)
+    return tar_path, content
+
+
+def json_report_saver(report_dir: Path):
+    """与网页 write_report 同口径的标准库报告持久化（原子写 + 回读解析）。"""
+
+    def saver(report) -> None:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(report.to_json(), ensure_ascii=False, indent=2).encode("utf-8")
+        final = report_dir / f"{report.id}.json"
+        tmp = report_dir / f".{report.id}.json.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, final)
+        json.loads(final.read_text(encoding="utf-8"))
+
+    return saver
+
+
+def failing_report_saver(report) -> None:
+    raise OSError("injected report write failure (simulated report dir unwritable)")
+
+
+def test_report_commit_failure_interleave() -> None:
+    with tempfile.TemporaryDirectory(prefix="ci-reporttx-") as td:
+        td = Path(td)
+        root = td / "target"
+        rdir = td / "reports"
+        rdir.mkdir()
+        tar_a, content_a = build_same_name_tar(td / "same-a.tar", "BATCH-A")
+        tar_b, content_b = build_same_name_tar(td / "same-b.tar", "BATCH-B")
+        ok_saver = json_report_saver(rdir)
+
+        # --- A：文件已恢复并校验通过，但报告提交失败 → 事务补偿回滚 ---
+        try:
+            commit_restore(tar_a, root, tar_name="same-a.tar",
+                           save_report=failing_report_saver)
+            check(False, "报告写入失败时 commit_restore 应抛 ReportCommitError")
+        except ReportCommitError as exc:
+            check(exc.stage == "report", f"失败阶段为 report（实际 {exc.stage}）")
+            check("报告" in str(exc) and "撤销" in str(exc),
+                  f"ReportCommitError 说明报告原因与撤销动作：{str(exc)[:140]}")
+        except RestoreError as exc:  # noqa: BLE001
+            check(False, f"期望 ReportCommitError，实际 {type(exc).__name__}: {exc}")
+
+        leftovers = (
+            sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p != root)
+            if root.exists() else []
+        )
+        check(leftovers == [], f"A 补偿回滚后目标盘零残留（实际 {leftovers}）")
+        check(not (root / "Shared.txt").exists(), "A 的 Shared.txt 已撤销")
+        check(not (root / "links" / "to_shared").exists(), "A 的链接已撤销")
+        check(os.listdir(rdir) == [],
+              f"报告目录无 JSON / 临时文件残留（实际 {os.listdir(rdir)}）")
+
+        # --- B：A 已撤销，B 只按盘上实际剩余路径判重 → 原名直接落盘 ---
+        rep_b = commit_restore(tar_b, root, tar_name="same-b.tar", save_report=ok_saver)
+        check(rep_b.status == "committed", "前批撤销后 B 批正常提交")
+        rows_b = {r["archive_path"]: r for r in rep_b.rows}
+        check(rows_b["Shared.txt"]["actual_rel"] == "Shared.txt",
+              "前批撤销后无占位：B 的 Shared.txt 按原名直接落盘（未改位）")
+        check(rows_b["Shared.txt"]["disposition"] == "create",
+              f"B 的 Shared.txt 处置为直接落盘（实际 {rows_b['Shared.txt']['disposition']}）")
+        check(rows_b["links/to_shared"]["new_link_target"] == "../Shared.txt",
+              f"B 的相对链接仍指向本批 Shared.txt：{rows_b['links/to_shared']['new_link_target']}")
+        check((root / "Shared.txt").read_bytes() == content_b, "盘上 Shared.txt 内容属于 B 批")
+        check(os.readlink(root / "links/to_shared") == "../Shared.txt", "B 盘上链接串为 ../Shared.txt")
+        check((root / "links/to_shared").read_bytes() == content_b,
+              "经 B 的链接读到 B 自己的文件内容（不是 A 的）")
+        rb_json = rdir / f"{rep_b.id}.json"
+        check(rb_json.is_file(), "B 的完整报告 JSON 已落盘")
+        loaded = json.loads(rb_json.read_text(encoding="utf-8"))
+        check(loaded["status"] == "committed" and len(loaded["rows"]) == 3,
+              "B 的报告 JSON 可完整回读（3 行映射）")
+
+        # --- 并发交错 1：A 报告失败 / B 报告成功，两批同时上传 ---
+        root2 = td / "target2"
+        rdir2 = td / "reports2"
+        rdir2.mkdir()
+        ok_saver2 = json_report_saver(rdir2)
+        outcomes: dict[str, tuple[str, object]] = {}
+        barrier = threading.Barrier(2)
+
+        def worker(tag: str, tar: Path, saver) -> None:
+            barrier.wait(timeout=30)
+            try:
+                outcomes[tag] = ("ok", commit_restore(
+                    tar, root2, tar_name=tar.name, save_report=saver))
+            except RestoreError as exc:  # noqa: BLE001
+                outcomes[tag] = ("fail", exc)
+
+        t_a = threading.Thread(target=worker, args=("A", tar_a, failing_report_saver))
+        t_b = threading.Thread(target=worker, args=("B", tar_b, ok_saver2))
+        t_a.start()
+        t_b.start()
+        t_a.join(60)
+        t_b.join(60)
+        check(not t_a.is_alive() and not t_b.is_alive(), "并发两批均在超时内结束")
+        check(outcomes.get("A", ("", None))[0] == "fail", "并发中 A（报告注入失败）受控失败")
+        check(isinstance(outcomes.get("A", ("", None))[1], ReportCommitError),
+              "A 的失败类型为 ReportCommitError（已补偿回滚）")
+        check(outcomes.get("B", ("", None))[0] == "ok", "并发中 B 提交成功")
+        rep_b2 = outcomes["B"][1]
+        disk = sorted(p.relative_to(root2).as_posix()
+                      for p in root2.rglob("*") if p != root2)
+        expected_b = sorted(r["actual_rel"] for r in rep_b2.rows)  # type: ignore[union-attr]
+        check(disk == expected_b,
+              f"并发失败批零残留、磁盘只留成功批路径：disk={disk} expected={expected_b}")
+        rows_b2 = {r["archive_path"]: r for r in rep_b2.rows}  # type: ignore[union-attr]
+        b_file = root2 / rows_b2["Shared.txt"]["actual_rel"]
+        check(b_file.read_bytes() == content_b, "并发交错后同名文件是成功批 B 的内容")
+        b_link = root2 / rows_b2["links/to_shared"]["actual_rel"]
+        check(b_link.is_symlink()
+              and os.readlink(b_link) == rows_b2["links/to_shared"]["new_link_target"],
+              "并发交错后 B 的链接串与其报告一致")
+        check(b_link.read_bytes() == content_b, "并发交错后链接跟随到 B 自己的文件")
+        leaked = []
+        for p in root2.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    if b"BATCH-A" in p.read_bytes():
+                        leaked.append(p.relative_to(root2).as_posix())
+                except OSError:
+                    pass
+        check(not leaked, f"失败批 A 的内容无任何残留（{leaked}）")
+        check(sorted(os.listdir(rdir2)) == [f"{rep_b2.id}.json"],  # type: ignore[union-attr]
+              f"报告目录只有成功批 B 的一份完整报告（{os.listdir(rdir2)}）")
+
+        # --- 并发交错 2：两个同名归档同时上传且都成功 → 后批改位，链接各指本批 ---
+        tar_c, content_c = build_same_name_tar(td / "same-c.tar", "BATCH-C")
+        tar_d, content_d = build_same_name_tar(td / "same-d.tar", "BATCH-D")
+        root3 = td / "target3"
+        rdir3 = td / "reports3"
+        rdir3.mkdir()
+        saver3 = json_report_saver(rdir3)
+        out3: dict[str, RestoreReport] = {}
+        barrier3 = threading.Barrier(2)
+
+        def worker_ok(tag: str, tar: Path) -> None:
+            barrier3.wait(timeout=30)
+            out3[tag] = commit_restore(tar, root3, tar_name=tar.name, save_report=saver3)
+
+        tc = threading.Thread(target=worker_ok, args=("C", tar_c))
+        td_th = threading.Thread(target=worker_ok, args=("D", tar_d))
+        tc.start()
+        td_th.start()
+        tc.join(60)
+        td_th.join(60)
+        check(not tc.is_alive() and not td_th.is_alive(), "两个同名批次并发均完成")
+        check(set(out3) == {"C", "D"}, "两个并发同名批次都提交成功")
+        rep_c, rep_d = out3["C"], out3["D"]
+        rc = {r["archive_path"]: r for r in rep_c.rows}
+        rd = {r["archive_path"]: r for r in rep_d.rows}
+        ac = rc["Shared.txt"]["actual_rel"]
+        ad = rd["Shared.txt"]["actual_rel"]
+        check(ci_key(ac) != ci_key(ad), f"两批同名文件落盘路径 CI 唯一：{ac} / {ad}")
+        check({ac, ad} == {"Shared.txt", "Shared.restored-1.txt"},
+              f"先处理批占原名、后处理批改位 restored-1（实际 {ac} / {ad}）")
+        for tag, rows, content in (("C", rc, content_c), ("D", rd, content_d)):
+            file_actual = rows["Shared.txt"]["actual_rel"]
+            link_row = rows["links/to_shared"]
+            link_actual = link_row["actual_rel"]
+            link_dir = link_actual.rsplit("/", 1)[0] if "/" in link_actual else ""
+            want_link = os.path.relpath(file_actual, start=link_dir).replace(os.sep, "/")
+            check(link_row["new_link_target"] == want_link,
+                  f"{tag} 批链接重写指向本批文件：{link_row['new_link_target']} == {want_link}")
+            check(os.readlink(root3 / link_actual) == link_row["new_link_target"],
+                  f"{tag} 批盘上链接串与报告一致：{link_actual}")
+            check((root3 / link_actual).read_bytes() == content,
+                  f"{tag} 批链接跟随读到本批内容（未指向前一批）")
+            check((root3 / file_actual).read_bytes() == content,
+                  f"{tag} 批落盘文件内容属于本批")
+        check(len(list(rdir3.glob("*.json"))) == 2, "并发两批各留一份完整报告")
+
+
+# ---------------------------------------------------------------------------
+# 测试 7：路径安全单元检查
 # ---------------------------------------------------------------------------
 
 def test_path_safety_units() -> None:
@@ -338,7 +533,7 @@ def test_path_safety_units() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 测试 7：Flask 网页端到端（test client）
+# 测试 8：Flask 网页端到端（test client）
 # ---------------------------------------------------------------------------
 
 def test_flask_http() -> None:
@@ -443,7 +638,93 @@ def test_flask_http() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 测试 8：CLI 入口
+# 测试 9：网页层报告写失败 → 422 说明 + 补偿撤销；修复后同名批正常恢复
+# ---------------------------------------------------------------------------
+
+def test_report_failure_http() -> None:
+    try:
+        from app.web import create_app
+    except ImportError as exc:
+        print(f"  ⏭️  未安装 Flask（{exc}），跳过报告写失败 HTTP 用例")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="ci-reporthttp-") as td:
+        td = Path(td)
+        data_dir = td / "data"
+        root = data_dir / "demo_target"
+        rdir = data_dir / "reports"
+        udir = data_dir / "uploads"
+        rdir.mkdir(parents=True)
+        udir.mkdir(parents=True)
+        root.mkdir(parents=True)
+
+        app = create_app({
+            "DATA_DIR": str(data_dir),
+            "RESTORE_ROOT": str(root),
+            "REPORT_DIR": str(rdir),
+            "UPLOAD_DIR": str(udir),
+            "SECRET_KEY": "selftest-report-tx",
+        })
+        app.testing = True
+        client = app.test_client()
+
+        tar_a, content_a = build_same_name_tar(td / "http-a.tar", "HTTP-A")
+        tar_b, content_b = build_same_name_tar(td / "http-b.tar", "HTTP-B")
+
+        # 把报告路径变成一个普通文件：报告目录“写不进去”，且对 root / 非 root
+        # 都能稳定触发（mkdir(exist_ok=True) 遇到文件报 FileExistsError）。
+        shutil.rmtree(rdir)
+        rdir.write_text("not a report directory\n", encoding="utf-8")
+
+        with open(tar_a, "rb") as fh:
+            resp = client.post(
+                "/restore",
+                data={"tar": (fh, "http-a.tar")},
+                content_type="multipart/form-data",
+            )
+        text = resp.get_data(as_text=True)
+        check(resp.status_code == 422, f"报告提交失败返回受控 422（实际 {resp.status_code}）")
+        check("报告提交阶段" in text, "错误页标明失败阶段为“报告提交阶段”")
+        check("撤销" in text and "半份" in text,
+              "错误页说明已撤销本批新建内容且不留半份报告")
+        check("查看失败报告" not in text,
+              "报告目录不可写时页面不给出失效的报告回看链接")
+        check("Internal Server Error" not in text and "Traceback" not in text,
+              "报告失败被页面受控渲染，而不是 500 白页")
+        check(not (root / "Shared.txt").exists(), "HTTP 失败批的 Shared.txt 已撤销")
+        check(not (root / "links").exists(), "HTTP 失败批的 links/ 目录已撤销")
+        check(list(root.iterdir()) == [], "目标盘无本批残留（原有内容场景见引擎交错用例）")
+
+        # 报告目录恢复后，B 批经同一个原恢复页上传 → 成功且按撤销后的真实路径判重
+        rdir.unlink()
+        rdir.mkdir()
+        with open(tar_b, "rb") as fh:
+            resp = client.post(
+                "/restore",
+                data={"tar": (fh, "http-b.tar")},
+                content_type="multipart/form-data",
+            )
+        text = resp.get_data(as_text=True)
+        check(resp.status_code == 200, f"报告目录恢复后上传返回成功页（实际 {resp.status_code}）")
+        check("还原完成，整批已提交" in text and "回读重建成功" in text,
+              "成功页只在报告原子写入并回读通过后显示")
+        check("直接落盘" in text and "../Shared.txt" in text,
+              "B 批 Shared.txt 直接落盘、链接指向本批 ../Shared.txt")
+        check((root / "Shared.txt").read_bytes() == content_b, "HTTP B 批落盘内容正确")
+        check(os.readlink(root / "links" / "to_shared") == "../Shared.txt",
+              "HTTP B 批链接串正确")
+
+        reports = list(rdir.glob("*.json"))
+        check(len(reports) == 1, f"报告目录恰有 B 的一份完整成功报告（实际 {len(reports)}）")
+        rid = reports[0].stem
+        resp = client.get(f"/reports/{rid}")
+        check(resp.status_code == 200 and "http-b.tar" in resp.get_data(as_text=True),
+              "成功报告可经 /reports/<id> 完整回看")
+        check(list(udir.glob("*")) == [], "上传暂存文件处理后已清理")
+
+
+# ---------------------------------------------------------------------------
+# 测试 10：CLI 入口
 # ---------------------------------------------------------------------------
 
 def test_cli() -> None:
@@ -477,7 +758,10 @@ def main_run() -> int:
         ("坏链接整批失败（引擎）", test_bad_link_atomic),
         ("写入失败注入回滚（引擎）", test_write_failure_rollback),
         ("只读目录真实权限失败", test_permission_failure),
+        ("报告提交失败补偿回滚+同名交错判重（引擎/线程）",
+         test_report_commit_failure_interleave),
         ("Flask 网页端到端", test_flask_http),
+        ("报告写失败网页事务（HTTP）", test_report_failure_http),
         ("CLI 入口", test_cli),
     ]
     for name, fn in tests:

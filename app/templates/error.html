@@ -11,6 +11,7 @@
       <strong>
         {% if err.stage == 'plan' %}规划阶段（判重 / 链接校验，尚未写盘）
         {% elif err.stage == 'apply' %}写入阶段（已自动回滚本批全部写入）
+        {% elif err.stage == 'report' %}报告提交阶段（文件已校验通过，但报告未能完整写入/回看，本批已撤销）
         {% elif err.stage == 'rollback' %}回滚阶段（需人工检查）
         {% else %}{{ err.stage }}{% endif %}
       </strong>
@@ -22,12 +23,25 @@
         <div><span class="error-label">回滚详情</span><span>{{ report.rollback_detail }}</span></div>
       {% endif %}
     </div>
+    {% if err.stage == 'report' %}
+    <div class="notice notice-fail">
+      🔒 一致性事务已补偿：本批文件此前已通过逐字节 / 链接校验，但报告目录
+      <code>{{ settings.report_dir }}</code> 无法写入或回读整份报告；
+      系统已按写入日志<strong>逆序删除本批新建的文件、符号链接和空目录</strong>，
+      目标盘上原有的旧文件与目录保持不变，报告目录中也不会留下半份 JSON。
+      请检查报告目录的权限 / 磁盘空间 / 路径占用后重试。
+      <br>报告 ID：<code>{{ report.id }}</code>
+      {% if report.persisted %} · <a href="{{ url_for('report_view', rid=report.id) }}">查看失败报告</a>
+      {% else %} · 失败报告本身也未能写入该目录，因此暂无报告页可回看。{% endif %}
+    </div>
+    {% else %}
     <div class="notice notice-fail">
       🔒 事务保证：规划阶段零写入；写入阶段的失败已按操作日志逆序删除本批新建的
       文件、符号链接与空目录。目标盘中原有的旧文件与目录<strong>没有被覆盖或删除</strong>。
       报告 ID：<code>{{ report.id }}</code>
-      {% if report.id %} · <a href="{{ url_for('report_view', rid=report.id) }}">查看失败报告</a>{% endif %}
+      {% if report.persisted and report.id %} · <a href="{{ url_for('report_view', rid=report.id) }}">查看失败报告</a>{% endif %}
     </div>
+    {% endif %}
   {% else %}
     <p class="lead">{{ message or '还原失败。' }}</p>
     <div class="notice notice-fail">🔒 本次请求未产生还原结果；请检查归档格式后重试。</div>
@@ -43,6 +57,17 @@
       <li>先点“写入演示旧文件”，再上传仓库自带的 <code>samples/packages/bad-link.tar</code>。</li>
       <li>页面应显示本错误页，提示某个符号链接的目标不是归档内普通文件。</li>
       <li>返回首页查看目标目录：不会出现该包中的 <code>ok.txt</code>、<code>links/</code> 等任何条目（旧文件仍在）。</li>
+    </ol>
+  </details>
+
+  <details class="help-details">
+    <summary>可以这样验证“报告目录写不进去 → 已恢复内容被撤销”</summary>
+    <ol>
+      <li>在宿主机执行 <code>chmod 0555 data/reports</code>（容器以 root 运行时可改用
+        <code>rm -rf data/reports &amp;&amp; touch data/reports</code> 让报告路径变成文件）。</li>
+      <li>从本页上传任意含文件 / 链接的 TAR：页面返回 422 并说明是<strong>报告提交阶段</strong>失败。</li>
+      <li>检查 <code>data/demo_target</code>：本批新建的文件、链接、目录已全部撤销，原有演示旧文件仍在；<code>data/reports</code> 中没有半份 JSON 或临时文件。</li>
+      <li>恢复 <code>chmod 0755 data/reports</code>（或删掉占用文件并重建目录）后重新上传，即可正常看到恢复成功页与报告回看链接。</li>
     </ol>
   </details>
 </section>
